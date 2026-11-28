@@ -50,8 +50,8 @@ reverse-pass: ## Search for candidates from South Estonian entries
 bare-pass: ## Review deferred one-word translations with corpus and Ekilex context
 	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-bare $(if $(filter 1,$(APPLY_EXACT_UNIQUE)),--apply-exact-unique) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
 
-review-legacy: ## Review h1-legacy links and their pending uses
-	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-legacy --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
+review-legacy: ledger ## Review dictionary entries attached to active h1-legacy links
+	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-legacy $(if $(filter 1,$(APPLY_EXACT_UNIQUE)),--apply-exact-unique) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
 
 group-build: ## Build candidate groups
 	$(PYTHON) scripts/group_candidates.py build --db $(DB) --se-db $(SE_DB)

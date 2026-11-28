@@ -350,7 +350,7 @@ class TestH2(unittest.TestCase):
             self.assertEqual(db.execute("SELECT uses_total,uses_linked FROM reverse_use_coverage WHERE parent_id=?",
                                         (parent,)).fetchone(), (2, 2))
 
-    def test_legacy_review_excludes_deterministic_and_newer_links(self):
+    def test_legacy_review_covers_open_siblings_only_in_legacy_entries(self):
         build_ledger(self.db, self.se)
         fixtures = [("synaq:vro:1", "h1-legacy"), ("eki_mulgi:mulgi:2", REVERSE_VERSION),
                     ("synaq:vro:3", HARNESS_VERSION)]
@@ -361,17 +361,45 @@ class TestH2(unittest.TestCase):
                     (entry,),
                 ).fetchone()
                 cursor = db.execute(
-                    "INSERT INTO lewn_senses(synset_id,lang,lemma,pos,harness_version) VALUES(?,?,?,?,?)",
-                    ("estwn-et-9014-n", lang, headword, "n", version),
+                    "INSERT INTO lewn_senses(synset_id,lang,lemma,pos,harness_version,entry_id) VALUES(?,?,?,?,?,?)",
+                    ("estwn-et-9014-n", lang, headword, "n", version, entry),
                 )
                 db.execute("UPDATE dict_sense_ledger SET status='mapped_pass1',sense_id=? WHERE unit_id=?",
                            (cursor.lastrowid, unit))
-        result = run_reverse_pass(self.db, self.se, review_legacy=True, judge_fn=lambda _: [],
-                                  batches_dir=self.root / "batches")
-        self.assertEqual(result["units"], 1)
+        legacy_parent = "synaq:vro:1#1#0.0"
+        open_sibling = "synaq:vro:1#2#1.0"
+        run_reverse_pass(self.db, self.se, source="synaq", judge_fn=lambda _: [],
+                         batches_dir=self.root / "batches")
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT status FROM dict_sense_ledger WHERE unit_id=?",
+                                        (open_sibling,)).fetchone()[0], "unmapped")
+
+        def fallback(items):
+            self.assertEqual([item["unit_id"] for item in items], [open_sibling])
+            return [{"unit_id": open_sibling, "matches": [], "search_completed": True,
+                     "unmatched_use": {"quote": "tundmatu asi", "definition_et": "tundmatu asi",
+                                       "reason": "The open sibling has a distinct meaning"}}]
+
+        def judge(items):
+            return [{"unit_id": open_sibling, "decision": "none"}
+                    for item in items if item["unit_id"] == open_sibling]
+
+        result = run_reverse_pass(self.db, self.se, review_legacy=True, judge_fn=judge,
+                                  search_fn=fallback, batches_dir=self.root / "batches")
+        self.assertEqual(result["units"], 2)
+        self.assertEqual(result["couldnt_match"], 1)
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT DISTINCT parent_id FROM reverse_source_uses").fetchall(),
-                             [("synaq:vro:1#1#0.0",)])
+                             [(legacy_parent,)])
+            self.assertEqual(db.execute("SELECT status FROM dict_sense_ledger WHERE unit_id=?",
+                                        (legacy_parent,)).fetchone()[0], "mapped_pass1")
+            self.assertEqual(db.execute("SELECT status FROM dict_sense_ledger WHERE unit_id=?",
+                                        (open_sibling,)).fetchone()[0], "no_match")
+
+        # A timed-out judgment on the original use can resume within the same entry scope.
+        resumed = run_reverse_pass(self.db, self.se, review_legacy=True, judge_fn=lambda _: [],
+                                   batches_dir=self.root / "batches")
+        self.assertEqual(resumed["units"], 1)
 
     def test_defer_and_resume_one_word_glosses(self):
         build_ledger(self.db, self.se)

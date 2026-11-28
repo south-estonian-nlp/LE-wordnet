@@ -29,7 +29,7 @@ from search_estwn import clean_gloss_tokens, search_estwn
 from reverse_corpus import CORPUS_SCHEMA, agy_corpus_uses
 from reverse_uses import agy_split, source_uses, unit_options
 
-REVERSE_VERSION = "h4-dictionary-corpus"
+REVERSE_VERSION = "h5-legacy-entry-review"
 POS_MAP = {"s": "n", "v": "v", "adj": "a", "adv": "b"}
 
 VERDICT_SCHEMA = {"type": "object", "properties": {
@@ -297,17 +297,22 @@ def judge_candidate_pages(items: list[dict], judge: JudgeFn, page_size: int = 10
 
 
 def _next_units(conn, lang, source, limit, review_mapped, apply_exact_unique, include_bare, review_bare, review_legacy):
-    if review_bare:
-        statuses, kinds = ["deferred_bare", "ambiguous", "unmapped"], ["sense", "use"]
-    elif review_mapped or review_legacy:
-        statuses, kinds = ["mapped_pass1", "mapped_pass2", "entry_linked_sense_unknown", "unmapped"], ["sense", "use"]
+    if review_legacy:
+        statuses = ["unmapped", "deferred_bare", "ambiguous", "mapped_pass1", "mapped_pass2",
+                    "entry_linked_sense_unknown"]
+    elif review_mapped:
+        statuses = ["mapped_pass1", "mapped_pass2", "entry_linked_sense_unknown", "unmapped"]
+    elif review_bare:
+        statuses = ["deferred_bare", "ambiguous", "unmapped"]
     else:
-        statuses, kinds = ["unmapped"], ["sense", "use"]
-        if include_bare:
-            statuses.append("deferred_bare")
-    clauses = ["status IN (" + ",".join("?" for _ in statuses) + ")",
-               "unit_kind IN (" + ",".join("?" for _ in kinds) + ")"]
-    params = [*statuses, *kinds]
+        statuses = ["unmapped", "deferred_bare"] if include_bare else ["unmapped"]
+
+    clauses = ["status IN (" + ",".join("?" for _ in statuses) + ")", "unit_kind IN ('sense','use')"]
+    params = list(statuses)
+    legacy_entry = ("EXISTS (SELECT 1 FROM legacy_entries e WHERE e.entry_id=dict_sense_ledger.entry_id "
+                    "AND e.lang=dict_sense_ledger.lang)")
+    if review_legacy or not review_mapped:
+        clauses.append(legacy_entry if review_legacy else "NOT " + legacy_entry)
     if review_bare:
         clauses.append("""(
             (unit_kind='sense' AND (status='deferred_bare' OR
@@ -316,28 +321,21 @@ def _next_units(conn, lang, source, limit, review_mapped, apply_exact_unique, in
                 SELECT 1 FROM reverse_source_uses u WHERE u.unit_id=dict_sense_ledger.unit_id
                 AND json_extract(u.evidence_json,'$.corpus_evidence') IS NOT NULL))
         )""")
-    elif review_mapped or review_legacy:
-        clauses.append("""(
-            (unit_kind='sense' AND status!='unmapped'
+    elif review_legacy or review_mapped:
+        existing_reviews = """(
+            (unit_kind='sense' AND status IN ('mapped_pass1','mapped_pass2','entry_linked_sense_unknown')
              AND NOT EXISTS (SELECT 1 FROM reverse_entry_audits a WHERE a.unit_id=dict_sense_ledger.unit_id)
              AND NOT EXISTS (SELECT 1 FROM reverse_source_uses u WHERE u.parent_id=dict_sense_ledger.unit_id))
             OR (unit_kind='use' AND status='unmapped' AND EXISTS (
                 SELECT 1 FROM reverse_source_uses u JOIN dict_sense_ledger p ON p.unit_id=u.parent_id
                 WHERE u.unit_id=dict_sense_ledger.unit_id AND p.status IN
                     ('mapped_pass1','mapped_pass2','entry_linked_sense_unknown')))
-        )""")
+        )"""
         if review_legacy:
-            clauses.append("""EXISTS (
-                SELECT 1 FROM dict_sense_ledger parent
-                JOIN lewn_senses s ON s.link_status='active' AND s.harness_version=? AND
-                    (s.id=parent.sense_id OR (parent.status='entry_linked_sense_unknown' AND EXISTS (
-                        SELECT 1 FROM sense_evidence ev WHERE ev.sense_id=s.id AND ev.entry_id=parent.entry_id
-                        AND s.lang=parent.lang)))
-                WHERE parent.unit_id=COALESCE((SELECT u.parent_id FROM reverse_source_uses u
-                    WHERE u.unit_id=dict_sense_ledger.unit_id),dict_sense_ledger.unit_id)
-            )""")
-            params.append(LEGACY_VERSION)
-    if not (review_mapped or review_legacy or apply_exact_unique):
+            existing_reviews += """ OR status IN ('unmapped','deferred_bare')
+                OR (unit_kind='sense' AND status='ambiguous' AND note='bare translation has multiple exact senses')"""
+        clauses.append("(" + existing_reviews + ")")
+    if not apply_exact_unique:
         clauses.append("NOT EXISTS (SELECT 1 FROM reverse_proposals p WHERE p.unit_id=dict_sense_ledger.unit_id "
                        "AND p.origin='exact_unique' AND p.status='proposed')")
 
@@ -345,13 +343,19 @@ def _next_units(conn, lang, source, limit, review_mapped, apply_exact_unique, in
         clauses.append("lang=?"); params.append(lang)
     if source:
         clauses.append("source_slug=?"); params.append(source)
-    sql = (f"SELECT unit_id, entry_id, source_slug, lang, headword, pos, glosses_et FROM dict_sense_ledger "
-           f"WHERE {' AND '.join(clauses)} ORDER BY freq DESC, unit_id LIMIT ?")
-    rows = conn.execute(sql, (*params, limit)).fetchall()
+    sql = f"""
+        WITH legacy_entries AS (
+            SELECT DISTINCT ev.entry_id, s.lang
+            FROM lewn_senses s JOIN sense_evidence ev ON ev.sense_id=s.id
+            WHERE s.link_status='active' AND s.harness_version=?
+        )
+        SELECT unit_id, entry_id, source_slug, lang, headword, pos, glosses_et, status
+        FROM dict_sense_ledger WHERE {' AND '.join(clauses)} ORDER BY freq DESC, unit_id LIMIT ?
+    """
     return [
         {"unit_id": r[0], "entry_id": r[1], "source_slug": r[2], "lang": r[3], "headword": r[4],
-         "pos": r[5], "glosses": json.loads(r[6])}
-        for r in rows
+         "pos": r[5], "glosses": json.loads(r[6]), "status": r[7]}
+        for r in conn.execute(sql, (LEGACY_VERSION, *params, limit))
     ]
 
 
@@ -385,7 +389,7 @@ def run_reverse_pass(
             split_fn = lambda source: agy_split(source, agy_model)
         if search_fn is None:
             search_fn = lambda items: agy_search_missing(items, agy_model)
-        if review_bare and corpus_fn is None:
+        if (review_bare or review_legacy) and corpus_fn is None:
             corpus_fn = lambda unit: agy_corpus_uses(unit, agy_model)
         judge_fn = lambda items: agy_reverse_judge(items, model=agy_model)
     conn = sqlite3.connect(db_path)
@@ -399,7 +403,6 @@ def run_reverse_pass(
              "exact_unique_proposed": 0, "unverified": 0}
 
     units = _next_units(conn, lang, source, limit, review_mapped, apply_exact_unique, include_bare, review_bare, review_legacy)
-    review_mapped = review_mapped or review_legacy
     stats["units"] = len(units)
     to_judge: list[dict] = []
     decisions: list[dict] = []  # {unit, synset_id, decision, match_type, confidence, origin, note, evidence, cands}
@@ -433,55 +436,14 @@ def run_reverse_pass(
                           "ekilex_senses": retry_context})
             continue
         options = unit_options(se, unit)
-        if include_bare and not review_bare:
+        review_existing = unit["status"] in {"mapped_pass1", "mapped_pass2", "entry_linked_sense_unknown"}
+        if include_bare and not (review_bare or review_legacy):
             conn.execute("UPDATE dict_sense_ledger SET status='unmapped' WHERE unit_id=? AND status='deferred_bare'",
                          (unit["unit_id"],))
         has_examples = any(ev.get("dictionary_example") for ev in options)
         multiple_glosses = len(unit["glosses"]) > 1
         bare = bool(options and not has_examples and not multiple_glosses and len(unit["glosses"][0].split()) == 1)
-        if review_bare and bare:
-            initial = candidate_synsets(conn, unit, embed_dir)
-            exact = [c for c in initial if c["matched_by"] == "exact_lemma"]
-            context = ekilex_lookup(unit["glosses"][0]) if ekilex_lookup else []
-            if len(exact) == 1 and len(context) <= 1:
-                if apply_exact_unique:
-                    conn.execute("UPDATE dict_sense_ledger SET status='unmapped' WHERE unit_id=?", (unit["unit_id"],))
-                else:
-                    conn.execute("UPDATE dict_sense_ledger SET status='deferred_bare' WHERE unit_id=?", (unit["unit_id"],))
-                candidate_cache[unit["unit_id"]] = exact
-                queue.append({**unit, "evidence": options[0]})
-                continue
-            result = corpus_fn({**unit, "ekilex_senses": context}) if corpus_fn else {}
-            if not result.get("searched"):
-                continue
-            uses = {}
-            for example in result["uses"][:4]:
-                corpus = verified_corpus_usage(se, unit["lang"], unit["headword"],
-                                               example.get("unit_id"), example.get("quote"))
-                if not corpus or corpus["unit_id"] in uses:
-                    continue
-                key = json.dumps([unit["unit_id"], corpus["unit_id"]], ensure_ascii=False)
-                uid = unit["unit_id"] + "#corpus-" + hashlib.sha256(key.encode()).hexdigest()[:24]
-                uses[corpus["unit_id"]] = {**unit, "unit_id": uid, "evidence": {
-                    **options[0], "corpus_evidence": corpus}, "quote": corpus["quote"],
-                    "query_et": example["query_et"], "ekilex_senses": context}
-            if uses:
-                register_uses(unit, uses.values(), model_tag)
-                stats["corpus_uses"] += len(uses)
-            else:
-                conn.execute("UPDATE dict_sense_ledger SET status='ambiguous', note=? WHERE unit_id=?",
-                             ("no verified corpus examples for this bare translation", unit["unit_id"]))
-                stats["corpus_unresolved"] += 1
-            continue
-        if review_bare:
-            conn.execute("UPDATE dict_sense_ledger SET status='unmapped' WHERE unit_id=? AND status='deferred_bare'",
-                         (unit["unit_id"],))
-        if not include_bare and not review_bare and bare:
-            conn.execute("UPDATE dict_sense_ledger SET status='deferred_bare' WHERE unit_id=? AND status='unmapped'",
-                         (unit["unit_id"],))
-            stats["deferred_bare"] += 1
-            continue
-        if review_mapped:
+        if review_existing:
             exact_link = conn.execute(
                 "SELECT 1 FROM dict_sense_ledger l JOIN lewn_senses s ON s.id=l.sense_id "
                 "WHERE l.unit_id=? AND s.verified_by='ekilex_exact'", (unit["unit_id"],)
@@ -491,18 +453,64 @@ def run_reverse_pass(
                 conn.execute("INSERT OR IGNORE INTO reverse_entry_audits VALUES (?,?,?)",
                              (unit["unit_id"], run_id, outcome))
                 continue
-        needs_split = review_mapped or has_examples or (multiple_glosses and split_fn)
+        if bare and (review_bare or (review_legacy and corpus_fn)):
+            initial = candidate_synsets(conn, unit, embed_dir)
+            exact = [c for c in initial if c["matched_by"] == "exact_lemma"]
+            context = ekilex_lookup(unit["glosses"][0]) if ekilex_lookup else []
+            if len(exact) == 1 and len(context) <= 1:
+                if not review_existing:
+                    status = "unmapped" if apply_exact_unique else "deferred_bare"
+                    conn.execute("UPDATE dict_sense_ledger SET status=? WHERE unit_id=?", (status, unit["unit_id"]))
+                    candidate_cache[unit["unit_id"]] = exact
+                    queue.append({**unit, "evidence": options[0]})
+                    continue
+            else:
+                result = corpus_fn({**unit, "ekilex_senses": context}) if corpus_fn else {}
+                if not result.get("searched"):
+                    continue
+                uses = {}
+                for example in result["uses"][:4]:
+                    corpus = verified_corpus_usage(se, unit["lang"], unit["headword"],
+                                                   example.get("unit_id"), example.get("quote"))
+                    if not corpus or corpus["unit_id"] in uses:
+                        continue
+                    key = json.dumps([unit["unit_id"], corpus["unit_id"]], ensure_ascii=False)
+                    uid = unit["unit_id"] + "#corpus-" + hashlib.sha256(key.encode()).hexdigest()[:24]
+                    uses[corpus["unit_id"]] = {**unit, "unit_id": uid, "evidence": {
+                        **options[0], "corpus_evidence": corpus}, "quote": corpus["quote"],
+                        "query_et": example["query_et"], "ekilex_senses": context}
+                if uses:
+                    register_uses(unit, uses.values(), model_tag)
+                    stats["corpus_uses"] += len(uses)
+                else:
+                    if review_existing:
+                        conn.execute("INSERT OR IGNORE INTO reverse_entry_audits VALUES (?,?,?)",
+                                     (unit["unit_id"], run_id, "no_verified_corpus_examples"))
+                    else:
+                        conn.execute("UPDATE dict_sense_ledger SET status='ambiguous', note=? WHERE unit_id=?",
+                                     ("no verified corpus examples for this bare translation", unit["unit_id"]))
+                    stats["corpus_unresolved"] += 1
+                continue
+        if review_bare or review_legacy:
+            conn.execute("UPDATE dict_sense_ledger SET status='unmapped' WHERE unit_id=? AND status='deferred_bare'",
+                         (unit["unit_id"],))
+        if not include_bare and not (review_bare or review_legacy) and bare:
+            conn.execute("UPDATE dict_sense_ledger SET status='deferred_bare' WHERE unit_id=? AND status='unmapped'",
+                         (unit["unit_id"],))
+            stats["deferred_bare"] += 1
+            continue
+        needs_split = review_existing or has_examples or (multiple_glosses and split_fn)
         if options and split_fn and not needs_split:
             initial = candidate_synsets(conn, unit, embed_dir)
             candidate_cache[unit["unit_id"]] = initial
             needs_split = not any(c["matched_by"] == "exact_lemma" for c in initial)
         if options and needs_split:
-            split = split_fn if has_examples or multiple_glosses or not review_mapped else None
+            split = split_fn if has_examples or multiple_glosses or not review_existing else None
             uses = source_uses(unit, options, split)
             if not uses:
                 continue
             register_uses(unit, uses, model_tag if split else DETERMINISTIC)
-        elif not review_mapped:
+        elif not review_existing:
             queue.append({**unit, "evidence": options[0] if options else None})
     conn.commit()
     for unit in queue:
@@ -684,14 +692,14 @@ if __name__ == "__main__":
     parser.add_argument("--defer-bare", action="store_true", help="Defer one-word glosses with no usage examples")
     reviews = parser.add_mutually_exclusive_group()
     reviews.add_argument("--review-mapped", action="store_true", help="Review existing mappings from all versions")
-    reviews.add_argument("--review-legacy", action="store_true", help="Review only active h1-legacy connections")
+    reviews.add_argument("--review-legacy", action="store_true", help="Review dictionary entries with an active h1-legacy connection")
     reviews.add_argument("--review-bare", action="store_true", help="Review deferred bare translations using corpus evidence")
     parser.add_argument("--ekilex-cache", type=Path, default=Path("output/ekilex_context.sqlite"))
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--apply-exact-unique", action="store_true")
     args = parser.parse_args()
     ekilex_lookup = None
-    if args.review_bare:
+    if args.review_bare or args.review_legacy:
         from ekilex_context import cached_lookup
         from embed_estwn import load_env_key
 
