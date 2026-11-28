@@ -12,8 +12,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-from dictionary_evidence import WIKI_SOURCE, verified_evidence
-from harness import HARNESS_VERSION, ensure_v2_schema, record_link_event
+from build_ledger import headword_key
+from dictionary_evidence import WIKI_SOURCE, verified_corpus_usage, verified_evidence
+from harness import DETERMINISTIC, HARNESS_VERSION, ensure_v2_schema, record_link_event
 
 
 VALID_MATCH_TYPES = {"eq_synonym", "eq_near_synonym", "corpus_attested"}
@@ -75,6 +76,7 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
     data = json.loads(batch_path.read_text(encoding="utf-8"))
     batch_id = data["batch_id"]
     default_layer = data.get("layer", "dict_core")
+    ekilex_exact = data.get("stage") == "ekilex_exact"
     require_sense_evidence = data.get("schema_version", 1) >= 2
 
     se_conn = sqlite3.connect(f"file:{se_db_path}?mode=ro", uri=True) if se_db_path and se_db_path.exists() else None
@@ -134,6 +136,14 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
             conn.execute("ALTER TABLE lewn_senses ADD COLUMN dictionary_evidence TEXT")
         ensure_v2_schema(conn)
         harness = data.get("harness") or {"version": HARNESS_VERSION}
+        existing_headwords = set()
+        if ekilex_exact:
+            if harness.get("model") != DETERMINISTIC:
+                raise ValueError("Ekilex batches require deterministic provenance.")
+            existing_headwords = {
+                (lang, headword_key(lemma))
+                for lang, lemma in conn.execute("SELECT lang, lemma FROM lewn_senses WHERE layer='dict_core'")
+            }
         # Duplicate dictionary records seen during retrieval: {synset_id: {entry_id: [records]}}
         also_map = data.get("evidence_also_attested") or {}
         synset_cols = {row[1] for row in conn.execute("PRAGMA table_info(lewn_synsets)")}
@@ -148,8 +158,11 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
             if kind in {"estwn_gap", "estwn_review"}:
                 estwn_id = item["estwn_id"]
                 conn.execute(
-                    "UPDATE estwn_synsets SET status=?, batch_id=?, updated_at=datetime('now') WHERE synset_id=?",
-                    ("needs_review" if kind == "estwn_review" else "gap", batch_id, estwn_id),
+                    """UPDATE estwn_synsets SET status=CASE WHEN EXISTS (
+                           SELECT 1 FROM lewn_senses WHERE synset_id=? AND verified_by='ekilex_exact'
+                           AND link_status='active'
+                       ) THEN 'mapped' ELSE ? END, batch_id=?, updated_at=datetime('now') WHERE synset_id=?""",
+                    (estwn_id, "needs_review" if kind == "estwn_review" else "gap", batch_id, estwn_id),
                 )
                 review_count += kind == "estwn_review"
                 gaps_marked += kind == "estwn_gap"
@@ -163,6 +176,11 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
             pos = item["pos"]
             def_et = item.get("definition_et", "")
             def_en = item.get("definition_en", "")
+            if kind == "existing_le_concept" and not conn.execute(
+                "SELECT 1 FROM lewn_synsets WHERE synset_id=? AND origin='new_le_concept' "
+                "AND adversarial_status IN ('pending','survived')", (synset_id,)
+            ).fetchone():
+                continue
             adv_status = "pending" if kind == "new_le_concept" else "n/a"
 
             if kind == "estwn_mapped" and estwn_id:
@@ -192,7 +210,9 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                 s_layer = s.get("layer", layer)
                 evidence = None
                 if s_layer == "dict_core" and require_sense_evidence:
-                    verified = verified_evidence(se_conn, s, lewn_conn=conn)
+                    verified = verified_evidence(
+                        se_conn, s, lewn_conn=conn, dictionary_rowid=s.get("dictionary_rowid") if ekilex_exact else None,
+                    )
                     if verified is None:
                         senses_rejected += 1
                         continue
@@ -213,23 +233,55 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                             continue
                 else:
                     db_hw = None
+                if s_layer == "dict_core" and s.get("corpus_evidence"):
+                    corpus = s["corpus_evidence"]
+                    verified_corpus = verified_corpus_usage(
+                        se_conn, s["lang"], db_hw, corpus.get("unit_id"), corpus.get("quote")
+                    )
+                    if not verified_corpus or not s.get("citation"):
+                        senses_rejected += 1
+                        continue
+                    evidence = {**evidence, "corpus_evidence": verified_corpus}
+                if s_layer == "dict_core" and (s.get("citation") or data.get("schema_version", 1) >= 3):
+                    citation = (s.get("citation") or "").strip()
+                    if not citation or not (s.get("evidence_note") or "").strip() or not any(
+                        citation in text for text in (
+                            (evidence or {}).get("dictionary_gloss", ""),
+                            (evidence or {}).get("dictionary_example", ""),
+                            (evidence or {}).get("corpus_evidence", {}).get("quote", ""),
+                        )
+                    ):
+                        senses_rejected += 1
+                        continue
+                    evidence = {**evidence, "citation": citation}
                 exact_lemma = db_hw if db_hw else s["lemma"]
                 exact_raw = db_hw if db_hw else s.get("raw_headword", exact_lemma)
                 norm_mt = normalize_match_type(s.get("match_type"), layer=s_layer)
                 if require_sense_evidence and s_layer == "dict_core" and norm_mt != "eq_synonym":
                     senses_held += 1
                     continue
+                if ekilex_exact:
+                    proof = s["ekilex"]
+                    unit_key = (s["lang"], headword_key(exact_lemma))
+                    ledger_unit = conn.execute(
+                        """SELECT glosses_et FROM dict_sense_ledger
+                           WHERE unit_id=? AND entry_id=? AND lang=? AND status='unmapped' AND unit_kind='sense'""",
+                        (s["unit_id"], s["entry_id"], s["lang"]),
+                    ).fetchone()
+                    if (unit_key in existing_headwords or not ledger_unit
+                            or json.loads(ledger_unit[0]) != [s["dictionary_gloss"]]):
+                        continue
+                    existing_headwords.add(unit_key)
+                    evidence = {**evidence, "ekilex": proof}
                 verified_senses.append((s, s_layer, exact_lemma, exact_raw, norm_mt, evidence))
 
             if kind == "estwn_mapped" and not verified_senses:
-                if estwn_id:
-                    already_mapped = (
-                        data.get("stage") == "backfill"
-                        and conn.execute(
-                            "SELECT 1 FROM lewn_senses WHERE synset_id = ? LIMIT 1", (estwn_id,)
-                        ).fetchone()
-                        is not None
-                    )
+                if estwn_id and not ekilex_exact:
+                    already_mapped = conn.execute(
+                        """SELECT 1 FROM lewn_senses WHERE synset_id=? AND link_status='active'
+                           AND (? OR verified_by='ekilex_exact') LIMIT 1""",
+                        (estwn_id, data.get("stage") == "backfill"),
+                    ).fetchone()
                     if not already_mapped:
                         conn.execute(
                             "UPDATE estwn_synsets SET status=?, batch_id=?, updated_at=datetime('now') WHERE synset_id=?",
@@ -237,6 +289,11 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                         )
                         review_count += require_sense_evidence
                         gaps_marked += not require_sense_evidence
+                    elif data.get("stage") == "expand":
+                        conn.execute(
+                            """UPDATE estwn_synsets SET status='mapped', batch_id=?, updated_at=datetime('now')
+                               WHERE synset_id=?""", (batch_id, estwn_id),
+                        )
                 continue
 
             if kind == "new_le_concept" and require_sense_evidence and not verified_senses:
@@ -244,8 +301,9 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
 
             if kind == "estwn_mapped" and estwn_id:
                 conn.execute(
-                    "UPDATE estwn_synsets SET status='mapped', batch_id=?, updated_at=datetime('now') WHERE synset_id=?",
-                    (batch_id, estwn_id),
+                    """UPDATE estwn_synsets SET status='mapped', batch_id=?, updated_at=datetime('now')
+                       WHERE synset_id=? AND (NOT ? OR status NOT IN ('pending','needs_review'))""",
+                    (batch_id, estwn_id, ekilex_exact),
                 )
                 rels = conn.execute(
                     "SELECT rel_type, target_synset FROM estwn_relations WHERE src_synset = ?",
@@ -285,10 +343,11 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                         ELSE COALESCE(NULLIF(excluded.ili_note, ''), lewn_synsets.ili_note)
                     END,
                     status=excluded.status
+                WHERE NOT ?
                 """,
                 (
                     synset_id, kind, layer, estwn_id, ili, pos, def_et, def_en,
-                    ili_status, ili_note, item.get("status", "draft"), adv_status,
+                    ili_status, ili_note, item.get("status", "draft"), adv_status, ekilex_exact or kind == "existing_le_concept",
                 ),
             )
 
@@ -299,6 +358,9 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                 )
 
             for s, s_layer, exact_lemma, exact_raw, norm_mt, evidence in verified_senses:
+                link_harness = harness
+                if data.get("stage") in {"reverse", "mint"}:
+                    link_harness = s.get("connection_harness", harness)
                 prior = conn.execute(
                     "SELECT id, entry_id FROM lewn_senses WHERE synset_id=? AND lang=? AND lemma=? AND layer=?",
                     (synset_id, s["lang"], exact_lemma, s_layer),
@@ -317,6 +379,7 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                         confidence=MAX(lewn_senses.confidence, excluded.confidence),
                         evidence_note=excluded.evidence_note,
                         dictionary_evidence=excluded.dictionary_evidence
+                    WHERE ? != 'reverse'
                     """,
                     (
                         synset_id,
@@ -332,6 +395,7 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                         s.get("evidence_note", ""),
                         s.get("verified_by", "llm_judge"),
                         json.dumps(evidence, ensure_ascii=False) if evidence is not None else None,
+                        data.get("stage", ""),
                     ),
                 )
                 senses_added += 1
@@ -343,22 +407,47 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                     conn.execute(
                         """UPDATE lewn_senses SET harness_version=?, model=?, prompt_hash=?, run_id=?,
                            confirmed_harness=? WHERE id=?""",
-                        (harness.get("version"), harness.get("model"), harness.get("prompt_hash"),
-                         batch_id, harness.get("version"), sense_id),
+                        (link_harness.get("version"), link_harness.get("model"), link_harness.get("prompt_hash"),
+                         batch_id, link_harness.get("version"), sense_id),
                     )
-                    record_link_event(conn, sense_id, "created", harness, batch_id)
+                    record_link_event(conn, sense_id, "created", link_harness, batch_id)
+                    if ekilex_exact:
+                        conn.execute(
+                            """UPDATE dict_sense_ledger SET status='mapped_pass2', synset_id=?, sense_id=?,
+                               harness_version=?, run_id=?, updated_at=datetime('now') WHERE unit_id=?""",
+                            (synset_id, sense_id, link_harness.get("version"), batch_id, s["unit_id"]),
+                        )
                 else:
                     conn.execute(
                         "UPDATE lewn_senses SET confirmed_harness=? WHERE id=?",
-                        (harness.get("version"), sense_id),
+                        (link_harness.get("version"), sense_id),
                     )
                     if prior[1] and prior[1] != s.get("entry_id"):
                         record_link_event(
-                            conn, sense_id, "conflict", harness, batch_id,
+                            conn, sense_id, "conflict", link_harness, batch_id,
                             f"different primary entry: kept {prior[1]}, new {s.get('entry_id')}",
                         )
                     else:
-                        record_link_event(conn, sense_id, "confirmed", harness, batch_id)
+                        record_link_event(conn, sense_id, "confirmed", link_harness, batch_id)
+                if data.get("stage") == "reverse" and s.get("unit_id"):
+                    conn.execute(
+                        """UPDATE dict_sense_ledger SET status='mapped_pass2', synset_id=?, sense_id=?,
+                           harness_version=?, run_id=?, updated_at=datetime('now')
+                           WHERE unit_id=? AND entry_id=? AND lang=? AND status='unmapped'""",
+                        (synset_id, sense_id, link_harness.get("version"), batch_id,
+                         s["unit_id"], s["entry_id"], s["lang"]),
+                    )
+                    conn.execute("""UPDATE reverse_proposals SET status='applied' WHERE run_id=? AND unit_id=?
+                                    AND synset_id=? AND decision='link' AND EXISTS (
+                                        SELECT 1 FROM dict_sense_ledger WHERE unit_id=? AND run_id=? AND sense_id=?)""",
+                                 (batch_id, s["unit_id"], synset_id, s["unit_id"], batch_id, sense_id))
+                if data.get("stage") == "mint" and s.get("unit_id"):
+                    conn.execute(
+                        """UPDATE dict_sense_ledger SET status='candidate_new', synset_id=?, sense_id=?,
+                           run_id=?, updated_at=datetime('now')
+                           WHERE unit_id=? AND entry_id=? AND lang=? AND status='grouped'""",
+                        (synset_id, sense_id, batch_id, s["unit_id"], s["entry_id"], s["lang"]),
+                    )
                 gloss = (evidence or {}).get("dictionary_gloss") if isinstance(evidence, dict) else None
                 if s.get("entry_id"):
                     conn.execute(

@@ -90,8 +90,12 @@ def build_tree(cur: sqlite3.Cursor) -> tuple[dict, dict, dict, dict, dict, dict]
             })
 
     new_le_map = {c["lewn_id"]: c for c in new_le_concepts}
-    for lsid, lang, lemma, match_type, conf, note, source in cur.execute(
-        "SELECT synset_id, lang, lemma, match_type, confidence, evidence_note, source_slug FROM lewn_senses ORDER BY confidence DESC, id"
+    sense_columns = {column[1] for column in cur.execute("PRAGMA table_info(lewn_senses)")}
+    model_column = "model" if "model" in sense_columns else "NULL"
+    version_column = "harness_version" if "harness_version" in sense_columns else "NULL"
+    for lsid, lang, lemma, match_type, conf, source, model, version in cur.execute(
+        f"SELECT synset_id, lang, lemma, match_type, confidence, source_slug, {model_column}, {version_column} "
+        "FROM lewn_senses ORDER BY confidence DESC, id"
     ):
         sense = {
             "lang": lang,
@@ -101,6 +105,10 @@ def build_tree(cur: sqlite3.Cursor) -> tuple[dict, dict, dict, dict, dict, dict]
         }
         if source:
             sense["src"] = source
+        if version:
+            sense["harness_version"] = version
+        if model:
+            sense["model"] = model
         if lsid in lewn_id_to_estwn:
             lewn_by_estwn[lewn_id_to_estwn[lsid]]["senses"].append(sense)
         elif lsid in new_le_map:

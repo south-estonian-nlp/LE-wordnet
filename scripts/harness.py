@@ -14,6 +14,7 @@ import sqlite3
 
 LEGACY_VERSION = "h1-legacy"
 HARNESS_VERSION = "h2"
+DETERMINISTIC = "deterministic"
 HARNESS_CHANGELOG = {
     "h1-legacy": "Original synset-first expansion; 25-candidate retrieval with per-lemma cap of 7 "
                  "(exact dictionary hits could be dropped, e.g. Mulgi välk).",
@@ -51,7 +52,7 @@ CREATE INDEX IF NOT EXISTS idx_sense_evidence_entry ON sense_evidence(entry_id);
 CREATE TABLE IF NOT EXISTS link_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sense_id INTEGER NOT NULL,
-    event TEXT NOT NULL,                           -- created | confirmed | conflict | superseded
+    event TEXT NOT NULL,                           -- created | confirmed | conflict | superseded | moved
     harness_version TEXT,
     run_id TEXT,
     model TEXT,
@@ -82,6 +83,23 @@ CREATE TABLE IF NOT EXISTS dict_sense_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_status ON dict_sense_ledger(status, lang);
 CREATE INDEX IF NOT EXISTS idx_ledger_entry ON dict_sense_ledger(entry_id);
+
+CREATE TABLE IF NOT EXISTS reverse_source_uses (
+    unit_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, evidence_json TEXT NOT NULL,
+    quote TEXT NOT NULL, query_et TEXT NOT NULL, model TEXT, run_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reverse_source_parent ON reverse_source_uses(parent_id);
+
+CREATE TABLE IF NOT EXISTS reverse_entry_audits (
+    unit_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, outcome TEXT NOT NULL
+);
+
+CREATE VIEW IF NOT EXISTS reverse_use_coverage AS
+SELECT u.parent_id, count(*) AS uses_total,
+       sum(CASE WHEN l.status='mapped_pass2' THEN 1 ELSE 0 END) AS uses_linked,
+       sum(CASE WHEN l.status='unmapped' THEN 1 ELSE 0 END) AS uses_pending,
+       sum(CASE WHEN l.status NOT IN ('mapped_pass2','unmapped') THEN 1 ELSE 0 END) AS uses_unresolved
+FROM reverse_source_uses u JOIN dict_sense_ledger l ON l.unit_id=u.unit_id GROUP BY u.parent_id;
 
 CREATE TABLE IF NOT EXISTS reverse_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,8 +161,12 @@ def prompt_fingerprint(*parts: object) -> str:
     return digest.hexdigest()[:12]
 
 
-def harness_metadata(model: str, *prompt_parts: object, version: str = HARNESS_VERSION) -> dict:
+def harness_metadata(model: str | None, *prompt_parts: object, version: str = HARNESS_VERSION) -> dict:
     return {"version": version, "model": model, "prompt_hash": prompt_fingerprint(*prompt_parts)}
+
+
+def agy_model_tag(model: str) -> str:
+    return f"agy-{model}"
 
 
 def ensure_v2_schema(conn: sqlite3.Connection) -> None:
@@ -158,6 +180,10 @@ def ensure_v2_schema(conn: sqlite3.Connection) -> None:
             conn.execute(statement)
     if "evidence_json" not in {row[1] for row in conn.execute("PRAGMA table_info(reverse_proposals)")}:
         conn.execute("ALTER TABLE reverse_proposals ADD COLUMN evidence_json TEXT")
+    if "confirmed_model" not in {row[1] for row in conn.execute("PRAGMA table_info(candidate_groups)")}:
+        conn.execute("ALTER TABLE candidate_groups ADD COLUMN confirmed_model TEXT")
+    if "confirmation_note" not in {row[1] for row in conn.execute("PRAGMA table_info(candidate_groups)")}:
+        conn.execute("ALTER TABLE candidate_groups ADD COLUMN confirmation_note TEXT")
     conn.execute("UPDATE lewn_senses SET harness_version=? WHERE harness_version IS NULL", (LEGACY_VERSION,))
     conn.execute(
         """

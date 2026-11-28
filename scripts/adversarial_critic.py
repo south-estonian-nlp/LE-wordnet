@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from harness import ensure_v2_schema, harness_metadata, record_link_event
+from harness import agy_model_tag, ensure_v2_schema, harness_metadata, record_link_event
 
 from search_estwn import EstWNCandidate, search_estwn
 
@@ -105,6 +105,14 @@ def _move_sense(
         "SELECT id FROM lewn_senses WHERE synset_id=? AND lang=? AND lemma=? AND layer=?",
         (target_id, s_lang, s_lemma, s_layer),
     ).fetchone()
+    # Older minted units have a synset pointer but no sense pointer.
+    conn.execute(
+        """UPDATE dict_sense_ledger SET synset_id=?, sense_id=?, status='mapped_pass2',
+           run_id=?, harness_version=?, updated_at=datetime('now')
+           WHERE sense_id=? OR (sense_id IS NULL AND status='candidate_new' AND lang=? AND headword=?
+             AND ?='dict_core' AND synset_id=(SELECT synset_id FROM lewn_senses WHERE id=?))""",
+        (target_id, dup[0] if dup else s_id, run_id, meta.get("version"), s_id, s_lang, s_lemma, s_layer, s_id),
+    )
     if dup:
         conn.execute("UPDATE OR IGNORE sense_evidence SET sense_id=? WHERE sense_id=?", (dup[0], s_id))
         conn.execute("DELETE FROM sense_evidence WHERE sense_id=?", (s_id,))
@@ -114,8 +122,12 @@ def _move_sense(
         conn.execute("DELETE FROM lewn_senses WHERE id=?", (s_id,))
         record_link_event(conn, dup[0], "confirmed", meta, run_id, f"critic merged duplicate sense {s_id}: {reason}")
     else:
-        conn.execute("UPDATE lewn_senses SET synset_id=? WHERE id=?", (target_id, s_id))
-        record_link_event(conn, s_id, "confirmed", meta, run_id, f"critic moved sense to {target_id}: {reason}")
+        conn.execute(
+            "UPDATE lewn_senses SET synset_id=?, model=?, harness_version=?, prompt_hash=?, run_id=?, "
+            "confirmed_harness=? WHERE id=?",
+            (target_id, meta.get("model"), meta.get("version"), meta.get("prompt_hash"), run_id, meta.get("version"), s_id),
+        )
+        record_link_event(conn, s_id, "moved", meta, run_id, f"critic moved sense to {target_id}: {reason}")
 
 
 def accept_hypernym_proposals(db_path: Path, proposal_ids: list[int] | None = None) -> int:
@@ -195,9 +207,12 @@ def run_adversarial_critic(
     embed_dir: Path | None = None,
     top_k: int = 15,
     limit: int | None = None,
+    *,
+    model: str | None = None,
 ) -> dict:
     if judge_fn is None:
         judge_fn = agy_adversarial_judge
+        model = agy_model_tag(AGY_MODEL)
 
     conn = sqlite3.connect(db_path)
     rows = conn.execute(
@@ -213,7 +228,7 @@ def run_adversarial_critic(
 
     ensure_v2_schema(conn)
     run_id = "critic_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    harness = harness_metadata(AGY_MODEL, CRITIC_SCHEMA, agy_adversarial_judge)
+    harness = harness_metadata(model, CRITIC_SCHEMA, agy_adversarial_judge)
     stats = {"checked": 0, "merged": 0, "survived": 0, "moved": 0, "hypernym_proposed": 0}
 
     for synset_id, pos, def_et, def_en, layer in rows:

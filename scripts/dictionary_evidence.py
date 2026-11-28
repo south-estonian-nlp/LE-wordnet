@@ -164,18 +164,21 @@ def evidence_options(
 
 
 def verified_evidence(
-    conn: sqlite3.Connection | None, sense: dict, lewn_conn: sqlite3.Connection | None = None
+    conn: sqlite3.Connection | None, sense: dict, lewn_conn: sqlite3.Connection | None = None,
+    *, dictionary_rowid: int | None = None,
 ) -> tuple[str, dict] | None:
     if sense.get("source_slug") == WIKI_SOURCE:
         return verified_wiki_evidence(lewn_conn, sense)
     gloss = normalized(sense.get("dictionary_gloss") or "")
     if conn is None or not sense.get("entry_id") or not gloss or sense.get("source_slug") in USAGE_SOURCES:
         return None
-    row = conn.execute(
-        """SELECT id, headword, source_slug, raw_entry, localities
-           FROM dict_entries WHERE entry_id=? AND lang=? AND source_slug=? AND lookup_key!=''""",
-        (sense["entry_id"], sense["lang"], sense.get("source_slug")),
-    ).fetchone()
+    sql = """SELECT id, headword, source_slug, raw_entry, localities
+             FROM dict_entries WHERE entry_id=? AND lang=? AND source_slug=? AND lookup_key!=''"""
+    params = (sense["entry_id"], sense["lang"], sense.get("source_slug"))
+    if dictionary_rowid is not None:
+        sql += " AND id=?"
+        params += (dictionary_rowid,)
+    row = conn.execute(sql, params).fetchone()
     if row is None:
         return None
     rowid, headword, source, raw_entry, localities = row
@@ -196,3 +199,31 @@ def verified_evidence(
                         proof["dictionary_locality"] = locality
                     return headword, proof
     return None
+
+def verified_corpus_usage(conn, lang, headword, unit_id, quote):
+    """Verify a cited passage and exact headword against a same-variety corpus row."""
+    if conn is None or not headword or not unit_id or not quote or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_units'"
+    ).fetchone():
+        return None
+    row = conn.execute(
+        "SELECT text, source_slug, lid_lang, lid_conf FROM corpus_units WHERE unit_id=? AND lang=?",
+        (unit_id, lang),
+    ).fetchone()
+    if not row or (row[2] and row[2] != lang and (row[3] or 0) >= 700):
+        return None
+    text = normalized(quote)
+    if text not in normalized(row[0]):
+        return None
+    headword = re.sub(r"[´`|]", "", normalized(headword.lower()))
+    cleaned = re.sub(r"[´`|]", "", text.lower())
+    if not headword or not re.search(r"(?<!\w)" + re.escape(headword) + r"(?!\w)", cleaned):
+        return None
+    usage = {"unit_id": unit_id, "quote": text, "source_slug": row[1], "lang": lang}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_translations'").fetchone():
+        usage["human_translations_et"] = [r[0] for r in conn.execute("""
+            SELECT t.translated_text FROM corpus_translations t JOIN corpus_units u ON u.id=t.unit_rowid
+            WHERE u.unit_id=? AND t.lang=? AND t.target_lang='et' AND t.origin='human'
+            ORDER BY t.reliability DESC, t.id LIMIT 2
+        """, (unit_id, lang))]
+    return usage

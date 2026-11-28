@@ -216,10 +216,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       key={`${s.lemma}_${i}`}
                       className="se-chip"
                       style={{ borderColor: `${LANG_COLORS[lang]}55` }}
-                      title={`match: ${s.match || 'n/a'} · confidence: ${s.conf}${s.src ? ` · source: ${s.src}` : ''}`}
+                      title={`match: ${s.match || 'n/a'} · confidence: ${s.conf}${s.src ? ` · source: ${s.src}` : ''} · connection: ${s.model || 'unrecorded'}${s.harness_version ? ` · pipeline ${s.harness_version}` : ''}`}
                     >
                       {s.lemma}
                       {s.match && <small>{s.match.replace('_dict', '')}</small>}
+                      {s.model && <small>{s.model}</small>}
                     </span>
                   ))}
                 </div>

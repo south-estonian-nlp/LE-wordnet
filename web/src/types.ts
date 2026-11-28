@@ -92,6 +92,8 @@ export interface SeSense {
   match: string;
   conf: number;
   src?: string;
+  model?: string;
+  harness_version?: string;
 }
 
 export interface MappedDetail {

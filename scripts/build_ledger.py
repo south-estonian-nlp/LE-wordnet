@@ -24,7 +24,7 @@ from pathlib import Path
 from dictionary_evidence import DERIVED_SOURCES, USAGE_SOURCES, normalized
 from harness import HARNESS_VERSION, ensure_v2_schema
 
-DEFAULT_SE_DB = Path("/Users/leokas/developer/voro-mcp-private/data/south_estonian.db")
+DEFAULT_SE_DB = Path(__file__).resolve().parents[2] / "voro-mcp-private/data/south_estonian.db"
 SENSE_LABEL = re.compile(r"\d+[a-z]?|[IVX]+|[a-z]")
 # Statuses a rebuild may recompute; anything later passes decided is preserved.
 REFRESHABLE = ("unmapped", "entry_linked_sense_unknown")
@@ -149,7 +149,7 @@ def mark_mapped_units(conn: sqlite3.Connection) -> int:
     changed = 0
     for entry_id, links in by_entry.items():
         units = conn.execute(
-            "SELECT unit_id, glosses_et, status FROM dict_sense_ledger WHERE entry_id=?", (entry_id,)
+            "SELECT unit_id, glosses_et, status FROM dict_sense_ledger WHERE entry_id=? AND unit_kind!='use'", (entry_id,)
         ).fetchall()
         hit_units: set[str] = set()
         for sense_id, synset_id, version, gloss in links:

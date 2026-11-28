@@ -15,6 +15,7 @@ so evidence is verified), queued for the adversarial critic. Each sense keeps it
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sqlite3
@@ -25,7 +26,7 @@ from typing import Callable
 
 from agy_call import AGY_MODEL, agy_json
 from apply_batch import apply_batch
-from harness import HARNESS_VERSION, ensure_v2_schema, harness_metadata
+from harness import HARNESS_VERSION, agy_model_tag, ensure_v2_schema, harness_metadata
 from reverse_search import DEFAULT_SE_DB, unit_evidence
 
 MAX_GROUP = 10
@@ -78,7 +79,7 @@ def build_groups(db_path: Path, se_db_path: Path = DEFAULT_SE_DB) -> dict:
     run_id = "group_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     rows = conn.execute(
         "SELECT unit_id, entry_id, lang, headword, glosses_et FROM dict_sense_ledger "
-        "WHERE status='no_match' AND unit_kind='sense'"
+        "WHERE status='no_match' AND unit_kind IN ('sense','use')"
     ).fetchall()
     units = {r[0]: {"entry_id": r[1], "lang": r[2], "headword": r[3], "glosses": json.loads(r[4])} for r in rows}
     uf = _UnionFind()
@@ -142,7 +143,7 @@ def build_groups(db_path: Path, se_db_path: Path = DEFAULT_SE_DB) -> dict:
         else:
             batches = [members]
         for batch in batches:
-            gid = "grp-" + sorted(batch)[0].replace("#", "-")[:120]
+            gid = "grp-" + hashlib.sha256(json.dumps(sorted(batch)).encode()).hexdigest()[:24]
             sig = sorted({s for pair, tags in signals.items() if pair[0] in batch and pair[1] in batch for s in tags})
             conn.execute(
                 """INSERT OR IGNORE INTO candidate_groups (group_id, status, signals_json, harness_version, run_id)
@@ -165,12 +166,16 @@ def build_groups(db_path: Path, se_db_path: Path = DEFAULT_SE_DB) -> dict:
 
 def _group_payload(conn: sqlite3.Connection, group_id: str) -> dict:
     members = conn.execute(
-        """SELECT l.unit_id, l.lang, l.headword, l.source_slug, l.glosses_et FROM candidate_group_members m
-           JOIN dict_sense_ledger l ON l.unit_id = m.unit_id WHERE m.group_id=?""",
+        """SELECT l.unit_id, l.lang, l.headword, l.source_slug, l.glosses_et, u.quote,
+                  (SELECT json_extract(p.evidence_json, '$.unmatched_definition_et') FROM reverse_proposals p
+                    WHERE p.unit_id=l.unit_id AND p.decision='couldnt_match' ORDER BY p.id DESC LIMIT 1)
+           FROM candidate_group_members m
+           JOIN dict_sense_ledger l ON l.unit_id = m.unit_id
+           LEFT JOIN reverse_source_uses u ON u.unit_id=l.unit_id WHERE m.group_id=?""",
         (group_id,),
     ).fetchall()
     return {"group_id": group_id, "members": [
-        {"unit_id": m[0], "lang": m[1], "headword": m[2], "source_slug": m[3], "glosses": json.loads(m[4])}
+        {"unit_id": m[0], "lang": m[1], "headword": m[2], "source_slug": m[3], "glosses": json.loads(m[4]), "quote": m[5], "proposed_meaning": m[6]}
         for m in members]}
 
 
@@ -178,16 +183,19 @@ def agy_confirm_groups(groups: list[dict]) -> list[dict]:
     prompt = (
         "You are a WordNet linguist. Each GROUP is a proposed set of South Estonian dictionary senses (with varieties) "
         "that might express one concept missing from Estonian WordNet. For each group decide: confirm (all members are "
-        "the same concept; give pos n/v/a/b and Estonian + English definitions), split (members are different "
+        "the same concept; give pos n/v/a/b, Estonian + English definitions, and a brief evidence-based rationale in note), split (members are different "
         "concepts; return subgroups as lists of unit_ids, each unit exactly once), or reject (not a lexical concept). "
-        "Groupings come from weak signals (shared rare gloss, cross-reference), so be sceptical.\n\n"
+        "Groupings come from weak signals (shared rare gloss, cross-reference), so be sceptical. Use the quoted source passages to distinguish uses. Check for an existing equivalent with the provided WordNet search tools before confirming.\n\n"
         + json.dumps(groups, ensure_ascii=False, indent=1)
     )
     return agy_json(prompt, CONFIRM_SCHEMA).get("groups", [])
 
 
-def confirm_groups(db_path: Path, judge_fn: ConfirmFn | None = None, limit: int = 50, batch_size: int = 8) -> dict:
-    judge_fn = judge_fn or agy_confirm_groups
+def confirm_groups(db_path: Path, judge_fn: ConfirmFn | None = None, limit: int = 50, batch_size: int = 8,
+                   *, model: str | None = None) -> dict:
+    if judge_fn is None:
+        judge_fn = agy_confirm_groups
+        model = agy_model_tag(AGY_MODEL)
     conn = sqlite3.connect(db_path)
     ensure_v2_schema(conn)
     run_id = "confirm_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
@@ -204,9 +212,9 @@ def confirm_groups(db_path: Path, judge_fn: ConfirmFn | None = None, limit: int 
             unit_ids = {m["unit_id"] for m in payload["members"]}
             if ans["decision"] == "confirm" and ans.get("pos") and ans.get("definition_et"):
                 conn.execute(
-                    "UPDATE candidate_groups SET status='confirmed', pos=?, definition_et=?, run_id=? WHERE group_id=?",
+                    "UPDATE candidate_groups SET status='confirmed', pos=?, definition_et=?, run_id=?, confirmed_model=?, confirmation_note=? WHERE group_id=?",
                     (ans["pos"], ans["definition_et"] + (f" | {ans['definition_en']}" if ans.get("definition_en") else ""),
-                     run_id, gid),
+                     run_id, model, ans.get("note", ""), gid),
                 )
                 stats["confirmed"] += 1
             elif ans["decision"] == "split" and sorted(u for sub in ans.get("subgroups", []) for u in sub) == sorted(unit_ids):
@@ -232,7 +240,7 @@ def confirm_groups(db_path: Path, judge_fn: ConfirmFn | None = None, limit: int 
 
 
 def mint_groups(db_path: Path, se_db_path: Path = DEFAULT_SE_DB, batches_dir: Path = Path("batches"),
-                model: str = AGY_MODEL) -> dict:
+                model: str | None = None) -> dict:
     """Create one ``new_le_concept`` synset per confirmed group (pending adversarial critic)."""
     conn = sqlite3.connect(db_path)
     ensure_v2_schema(conn)
@@ -242,23 +250,27 @@ def mint_groups(db_path: Path, se_db_path: Path = DEFAULT_SE_DB, batches_dir: Pa
         "SELECT MAX(CAST(substr(synset_id, 6, 6) AS INTEGER)) FROM lewn_synsets WHERE synset_id LIKE 'lewn-%'"
     ).fetchone()[0] or 0
     items, minted = [], []
-    for gid, pos, definition in conn.execute(
-        "SELECT group_id, pos, definition_et FROM candidate_groups WHERE status='confirmed' AND synset_id IS NULL ORDER BY group_id"
+    for gid, pos, definition, confirmed_model, note in conn.execute(
+        "SELECT group_id, pos, definition_et, confirmed_model, confirmation_note FROM candidate_groups "
+        "WHERE status='confirmed' AND synset_id IS NULL ORDER BY group_id"
     ).fetchall():
-        senses, unit_ids = [], []
-        for uid, entry_id, source, lang, headword, glosses in conn.execute(
-            """SELECT l.unit_id, l.entry_id, l.source_slug, l.lang, l.headword, l.glosses_et
-               FROM candidate_group_members m JOIN dict_sense_ledger l ON l.unit_id=m.unit_id WHERE m.group_id=?""", (gid,)
+        provenance = harness_metadata(confirmed_model or model, CONFIRM_SCHEMA, agy_confirm_groups)
+        senses = []
+        for uid, entry_id, source, lang, headword, glosses, evidence_json, quote in conn.execute(
+            """SELECT l.unit_id, l.entry_id, l.source_slug, l.lang, l.headword, l.glosses_et, u.evidence_json, u.quote
+               FROM candidate_group_members m JOIN dict_sense_ledger l ON l.unit_id=m.unit_id
+               LEFT JOIN reverse_source_uses u ON u.unit_id=l.unit_id WHERE m.group_id=?""", (gid,)
         ).fetchall():
-            ev = unit_evidence(se, {"entry_id": entry_id, "glosses": json.loads(glosses)})
+            ev = json.loads(evidence_json) if evidence_json else unit_evidence(se, {"entry_id": entry_id, "glosses": json.loads(glosses)})
             if not ev:
                 continue
-            senses.append({"lang": lang, "lemma": headword, "raw_headword": headword, "source_slug": source,
+            senses.append({"unit_id": uid, "lang": lang, "lemma": headword, "raw_headword": headword, "source_slug": source,
                            "entry_id": entry_id, "dictionary_gloss": ev["dictionary_gloss"],
                            "dictionary_example": ev.get("dictionary_example", ""),
                            "match_type": "eq_synonym", "confidence": 0.7,
-                           "evidence_note": f"minted from group {gid}"})
-            unit_ids.append(uid)
+                           "connection_harness": provenance,
+                           "citation": quote if note else None,
+                           "evidence_note": note or f"minted from group {gid}"})
         if not senses:
             continue
         last += 1
@@ -266,23 +278,19 @@ def mint_groups(db_path: Path, se_db_path: Path = DEFAULT_SE_DB, batches_dir: Pa
         de, _, en = (definition or "").partition(" | ")
         items.append({"kind": "new_le_concept", "synset_id": synset_id, "pos": pos,
                       "definition_et": de, "definition_en": en, "senses": senses})
-        minted.append((gid, synset_id, unit_ids))
+        minted.append((gid, synset_id))
     conn.commit()
     if items:
         batches_dir.mkdir(parents=True, exist_ok=True)
         path = batches_dir / f"{run_id}.json"
         path.write_text(json.dumps({
             "schema_version": 2, "batch_id": run_id, "stage": "mint", "layer": "dict_core",
-            "harness": harness_metadata(model, CONFIRM_SCHEMA, agy_confirm_groups), "items": items,
+            "harness": {"version": HARNESS_VERSION}, "items": items,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         apply_batch(path, db_path, se_db_path=se_db_path)
-        for gid, synset_id, unit_ids in minted:
+        for gid, synset_id in minted:
             if conn.execute("SELECT 1 FROM lewn_synsets WHERE synset_id=?", (synset_id,)).fetchone():
                 conn.execute("UPDATE candidate_groups SET status='minted', synset_id=? WHERE group_id=?", (synset_id, gid))
-                for uid in unit_ids:
-                    conn.execute(
-                        "UPDATE dict_sense_ledger SET status='candidate_new', synset_id=?, run_id=?, "
-                        "updated_at=datetime('now') WHERE unit_id=?", (synset_id, run_id, uid))
         conn.commit()
     conn.close()
     se.close()

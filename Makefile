@@ -1,59 +1,69 @@
 PYTHON := python3
 DB := lewn.db
-SE_DB := /Users/leokas/developer/voro-mcp-private/data/south_estonian.db
-BATCH_SIZE := 16
-MAX_BATCHES := 0
+SE_DB ?= ../voro-mcp-private/data/south_estonian.db
 
-.PHONY: ledger reverse-pass group-build group-confirm group-mint critic test start-pipeline fix-ili export embed export-viz viz viz-refresh fetch-wiki unfilter-dicts backfill-new-dicts
+.DEFAULT_GOAL := help
 
-start-pipeline:
-	$(PYTHON) scripts/run_batches.py --db $(DB) --se-db $(SE_DB) --batch-size $(BATCH_SIZE) --max-batches $(MAX_BATCHES)
+.PHONY: help ledger mechanical-pass reverse-pass bare-pass review-legacy group-build group-confirm group-mint critic test start-pipeline fix-ili export embed export-viz viz viz-refresh fetch-wiki
 
-unfilter-dicts:
-	$(PYTHON) scripts/prefilter_estwn.py --db $(DB) --se-db $(SE_DB) --unfilter-se-db
+help: ## Show available commands
+	@printf 'Usage: make <target>\n\n'
+	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z0-9_-]+:.*## / { printf "  %-20s %s\n", $$1, $$2 }' $(firstword $(MAKEFILE_LIST))
 
-backfill-new-dicts:
-	$(PYTHON) scripts/backfill_new_dicts.py --db $(DB) --se-db $(SE_DB) --promote-gaps --backfill-mapped --batch-size 20
+start-pipeline: ledger ## Run dictionary-first matching, concept review and the critic
+	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --defer-bare --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
+	$(MAKE) group-build
+	$(MAKE) group-confirm
+	$(MAKE) group-mint
+	$(MAKE) critic
 
-fetch-wiki:
+fetch-wiki: ## Fetch Võro Wikipedia sitelinks
 	$(PYTHON) scripts/fetch_vrowiki.py --db $(DB) --out data/vrowiki_sitelinks.json
-	$(PYTHON) scripts/prefilter_estwn.py --db $(DB) --unfilter-wiki --include-gaps
 
-fix-ili:
+fix-ili: ## Repair interlingual index links
 	$(PYTHON) scripts/fix_ili.py --db $(DB) --embed-dir embeddings --batch-size 20
 
-export:
+export: ## Export the dictionary core as WN-LMF XML
 	$(PYTHON) scripts/export_wnlmf.py --db $(DB) --layer dict_core --out output/lewn-dict-core.xml
 
-embed:
+embed: ## Generate Estonian WordNet embeddings
 	$(PYTHON) scripts/embed_estwn.py --db $(DB) --env-file ../vro-corpora/.env --batch-size 128 --delay 0.5
 
-export-viz:
+export-viz: ## Export web UI data from the database
 	$(PYTHON) scripts/export_viz.py --db $(DB) --out-dir web/public/data
 
-viz:
+viz: ## Start the web UI at http://127.0.0.1:5173
 	npm --prefix web run dev -- --host 127.0.0.1 --port 5173
 
-viz-refresh: export-viz viz
+viz-refresh: export-viz viz ## Export fresh data and start the web UI
 
 # h2 harness: dictionary-first coverage, grouping and critic (see scripts/harness.py)
-ledger:
+ledger: ## Build the dictionary coverage ledger
 	$(PYTHON) scripts/build_ledger.py --db $(DB) --se-db $(SE_DB)
 
-reverse-pass:
+mechanical-pass: ## Verify and apply exact-gloss links with Ekilex
+	$(PYTHON) scripts/deterministic_links.py --db $(DB) --se-db $(SE_DB) --apply
+
+reverse-pass: ## Search for candidates from South Estonian entries
 	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
 
-group-build:
+bare-pass: ## Review deferred one-word translations with corpus and Ekilex context
+	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-bare $(if $(filter 1,$(APPLY_EXACT_UNIQUE)),--apply-exact-unique) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
+
+review-legacy: ## Review h1-legacy links and their pending uses
+	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-legacy --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
+
+group-build: ## Build candidate groups
 	$(PYTHON) scripts/group_candidates.py build --db $(DB) --se-db $(SE_DB)
 
-group-confirm:
+group-confirm: ## Confirm candidate groups
 	$(PYTHON) scripts/group_candidates.py confirm --db $(DB) --limit $(or $(LIMIT),50)
 
-group-mint:
+group-mint: ## Mint synsets from confirmed groups
 	$(PYTHON) scripts/group_candidates.py mint --db $(DB) --se-db $(SE_DB)
 
-critic:
+critic: ## Review mappings with the adversarial critic
 	$(PYTHON) scripts/adversarial_critic.py --db $(DB) --embed-dir embeddings
 
-test:
+test: ## Run the pipeline and harness unit tests
 	$(PYTHON) -m unittest tests.test_pipeline tests.test_h2

@@ -28,7 +28,7 @@ from dictionary_evidence import (
     wiki_gloss,
 )
 from fix_ili import IliSimilarityScorer, run_fix_ili
-from harness import harness_metadata
+from harness import agy_model_tag, harness_metadata
 
 AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(Path.home() / ".local/bin/agy")
 AGY_MODEL = os.environ.get("LEWN_AGY_MODEL", "gemini-4-neon-medium")
@@ -69,8 +69,9 @@ EXPAND_SCHEMA = json.dumps({
                                 "match_type": {"type": "string", "enum": ["eq_synonym", "eq_near_synonym"]},
                                 "confidence": {"type": "number"},
                                 "evidence_note": {"type": "string"},
+                                "citation": {"type": "string"},
                             },
-                            "required": ["lang", "lemma", "source_slug", "entry_id", "dictionary_gloss", "match_type", "confidence"],
+                            "required": ["lang", "lemma", "source_slug", "entry_id", "dictionary_gloss", "match_type", "confidence", "citation", "evidence_note"],
                         },
                     },
                     "parked_candidates": {
@@ -183,6 +184,7 @@ def find_potential_matches(
     limit: int = 25,
     exclude_sources: set[str] | None = None,
     overflow: list[dict] | None = None,
+    exclude_entries: set[str] | None = None,
 ) -> list[dict]:
     """Retrieve dictionary entries that may belong to an EstWN synset.
 
@@ -202,6 +204,7 @@ def find_potential_matches(
     per_lang_cap = max(6, limit // 3)
     matches: list[dict] = []
     excluded_sources = USAGE_SOURCES | set(exclude_sources or ())
+    excluded_entries = exclude_entries or set()
     usage_list = sorted(excluded_sources)
     usage_placeholders = ",".join("?" for _ in usage_list)
     usage_filter = f" AND e.source_slug NOT IN ({usage_placeholders})" if usage_list else ""
@@ -224,7 +227,7 @@ def find_potential_matches(
         rowid: int, entry_id: str, lang: str, hw: str, src: str, raw_entry: str, localities: str,
         matched_gloss: str, max_total: int | None = None, exact: bool = False,
     ) -> bool:
-        if entry_id in seen_ids or src in excluded_sources:
+        if entry_id in seen_ids or entry_id in excluded_entries or src in excluded_sources:
             return False
         # Exact hits group by (variety, headword): every gloss they matched is a lemma of this
         # synset. Other stages group by (variety, headword, gloss) but also join an exact holder.
@@ -293,6 +296,8 @@ def find_potential_matches(
         ).fetchall()
         groups: dict[tuple[str, str], list[tuple]] = {}
         for row in rows:
+            if row[1] in excluded_entries:
+                continue
             groups.setdefault((row[2], _headword_key(row[3])), []).append(row)
         for (lang, _), members in groups.items():
             # Preferred record first: variety-specific source, gloss as the entry's first meaning.
@@ -558,6 +563,7 @@ def fetch_pending_batch(
     """
     params.append(batch_size)
     rows = conn.execute(sql, params).fetchall()
+    has_link_status = "link_status" in {row[1] for row in conn.execute("PRAGMA table_info(lewn_senses)")}
 
     items = []
     running_chars = 4
@@ -596,6 +602,15 @@ def fetch_pending_batch(
         potential: list[dict] = []
         if se_conn is not None:
             overflow: list[dict] = []
+            covered_entries = set()
+            if has_link_status:
+                verified = conn.execute(
+                    """SELECT entry_id, lang FROM lewn_senses WHERE synset_id=? AND verified_by='ekilex_exact'
+                       AND link_status='active' AND layer='dict_core'""", (sid,)
+                ).fetchall()
+                if verified:
+                    covered_entries = {entry_id for entry_id, _ in verified}
+                    item["verified_varieties"] = sorted({lang for _, lang in verified})
             potential.extend(
                 find_potential_matches(
                     se_conn,
@@ -603,6 +618,7 @@ def fetch_pending_batch(
                     en_lemmas_str=item.get("pwn_en_lemmas", ""),
                     exclude_sources=wiki_exclude,
                     overflow=overflow,
+                    exclude_entries=covered_entries,
                 )
             )
             if overflow:
@@ -653,9 +669,11 @@ def run_agy_expand_batch(items: list[dict], *, replay: bool = False) -> tuple[di
         "You are building the South Estonian WordNet (LE-WordNet) across 7 varieties: "
         "vro, seto, mulgi, tartu, leivu, lutsi, kraasna.\n\n"
         "INSTRUCTIONS:\n"
-        "1. Review `potential_matches` already pre-fetched for each EstWN synset, AND ALWAYS use the `south_estonian` MCP server "
-        "(`lookup_words` with `target_lang='et'`, `find_cognates`, or `search_dictionary_semantic`) whenever `potential_matches` is empty, "
-        "missing major varieties (`vro`, `seto`, `mulgi`, `tartu`), or the EstWN synset has multi-word lemmas (e.g. `hakkama saama`, `toime tulema`).\n"
+        "1. Review `potential_matches` already pre-fetched for each EstWN synset. The varieties in `verified_varieties` "
+        "already have verified links. ALWAYS use the `south_estonian` MCP server "
+        "(`lookup_words` with `target_lang='et'`, `find_cognates`, or `search_dictionary_semantic`) whenever candidates and verified links "
+        "together miss a major variety (`vro`, `seto`, `mulgi`, `tartu`), or the EstWN synset has multi-word lemmas "
+        "(e.g. `hakkama saama`, `toime tulema`).\n"
         "2. VERIFY & GATHER CONTEXT via MCP before deciding:\n"
         "   - Whenever `find_cognates` or `search_dictionary_semantic` returns a plausible candidate, call `lookup_words` "
         "on that South Estonian word (`lang=<variety>`) to inspect all its definitions and localities. "
@@ -678,6 +696,7 @@ def run_agy_expand_batch(items: list[dict], *, replay: bool = False) -> tuple[di
         "Check the source usage examples, including any `entry_examples` provided. When a bare gloss admits several readings "
         "and its examples support only a different reading, hold the candidate. Treat a qualified gloss such as '(vilja)vihk' "
         "as evidence for the narrower grain-sheaf sense.\n"
+        "   - Copy the distinguishing span of dictionary_example or dictionary_gloss into citation and explain in one sentence in evidence_note how this use matches the target definition.\n"
         "   - When filling `dictionary_example`, quote one source-language example verbatim, including its punctuation.\n"
         "   - EMS (eki_ems_dictionary) articles contain evidence from all Estonia, even on a row labeled for one variety. "
         "For EMS, also quote the exact `dictionary_example` that attests that gloss in the requested variety, "
@@ -772,6 +791,7 @@ def first_lemma(item: dict) -> str:
 
 def needs_lookup(item: dict) -> bool:
     varieties = {match["lang"] for match in item.get("potential_matches", [])}
+    varieties.update(item.get("verified_varieties", ()))
     return not {"vro", "seto", "mulgi", "tartu"} <= varieties or any(
         " " in lemma.strip() for lemma in item["estwn_lemmas"].split(",")
     )
@@ -855,7 +875,7 @@ def start_pipeline(
 
             out_path = batches_dir / f"{batch_id}.json"
             out_payload = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "batch_id": batch_id,
                 "stage": "expand",
                 "layer": "dict_core",
@@ -870,7 +890,7 @@ def start_pipeline(
             }
             if retrieval_overflow:
                 out_payload["retrieval_overflow"] = retrieval_overflow
-            out_payload["harness"] = harness_metadata(AGY_MODEL, EXPAND_SCHEMA, run_agy_expand_batch)
+            out_payload["harness"] = harness_metadata(agy_model_tag(AGY_MODEL), EXPAND_SCHEMA, run_agy_expand_batch)
             also_map: dict[str, dict[str, list]] = {}
             for item in pending:
                 for match in item.get("potential_matches", []):
