@@ -1,27 +1,68 @@
-PYTHON := python3
+PYTHON := $(if $(wildcard ../voro-mcp-private/.venv/bin/python),../voro-mcp-private/.venv/bin/python,python3)
 DB := lewn.db
 SE_DB ?= ../voro-mcp-private/data/south_estonian.db
+EMBED_DIR ?= embeddings
+MODEL ?= gemini-4-neon-medium
+CLAUDE_MODEL ?= claude-opus-5-5
+CODEX_MODEL ?= gpt-6.2-sol
+CRITIC_MODEL ?= gemini-4-neon-high
 
 .DEFAULT_GOAL := help
 
-.PHONY: help ledger mechanical-pass reverse-pass bare-pass review-legacy group-build group-confirm group-mint critic test start-pipeline fix-ili export embed export-viz viz viz-refresh fetch-wiki
+.PHONY: help stats run-agy run-codex run-claude migrate ledger mechanical-pass wiki-pass dossier-pass mwe-pass review-legacy concepts-mint critic fix-ili export embed export-viz viz viz-refresh fetch-wiki test
 
 help: ## Show available commands
 	@printf 'Usage: make <target>\n\n'
 	@awk 'BEGIN { FS = ":.*## " } /^[a-zA-Z0-9_-]+:.*## / { printf "  %-20s %s\n", $$1, $$2 }' $(firstword $(MAKEFILE_LIST))
 
-start-pipeline: ledger ## Run dictionary-first matching, concept review and the critic
-	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --defer-bare --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
-	$(MAKE) group-build
-	$(MAKE) group-confirm
-	$(MAKE) group-mint
-	$(MAKE) critic
+stats: ## Print dictionary, variety, EstWN, and ILI coverage progress to terminal
+	$(PYTHON) scripts/stats.py --db $(DB)
+
+run-agy: ## Run continuously with agy (gemini-4-neon-medium) until Ctrl+C or quota stop
+	$(PYTHON) scripts/run_continuous.py --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --backend agy --model $(MODEL) --phase $(or $(PHASE),all) --batch-size $(or $(BATCH_SIZE),15) $(if $(LANG_FILTER),--lang $(LANG_FILTER)) $(if $(SOURCE_FILTER),--source $(SOURCE_FILTER))
+
+run-codex: ## Run continuously with Codex (gpt-6.2-sol) until Ctrl+C or quota stop
+	$(PYTHON) scripts/run_continuous.py --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --backend codex --model $(CODEX_MODEL) --phase $(or $(PHASE),all) --batch-size $(or $(BATCH_SIZE),15) $(if $(LANG_FILTER),--lang $(LANG_FILTER)) $(if $(SOURCE_FILTER),--source $(SOURCE_FILTER))
+
+run-claude: ## Run continuously with Claude Code (Opus 5.5, medium effort)
+	$(PYTHON) scripts/run_continuous.py --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --backend claude --model $(CLAUDE_MODEL) --phase $(or $(PHASE),all) --batch-size $(or $(BATCH_SIZE),15) $(if $(LANG_FILTER),--lang $(LANG_FILTER)) $(if $(SOURCE_FILTER),--source $(SOURCE_FILTER))
+
+migrate: ## Run v3 in-place schema migration and orthographic deduplication
+	$(PYTHON) scripts/harness.py --db $(DB)
+
+ledger: ## Build/refresh the v3 dictionary sense ledger (Pass 1 senses + Pass 2 MWEs)
+	$(PYTHON) scripts/build_ledger.py --db $(DB) --se-db $(SE_DB)
+
+mechanical-pass: ## Zero-token pass: Ekilex exact links + Wikidata Võro Wiki links
+	$(PYTHON) scripts/deterministic_links.py --db $(DB) --se-db $(SE_DB) --apply
+	$(PYTHON) scripts/wiki_links.py --db $(DB)
+
+wiki-pass: ## Apply deterministic Wikidata P8814 Võro Wikipedia links
+	$(PYTHON) scripts/wiki_links.py --db $(DB)
+
+dossier-pass: ## Pass 1: batched Word-Dossier mapping (local hybrid retrieval + neon-medium)
+	$(PYTHON) scripts/dossier_pass.py --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --kind sense --limit $(or $(LIMIT),100) --batch-size $(or $(BATCH_SIZE),15) --model $(MODEL) $(if $(LANG_FILTER),--lang $(LANG_FILTER)) $(if $(SOURCE_FILTER),--source $(SOURCE_FILTER))
+
+mwe-pass: ## Pass 2: EMS/Mulgi phrasal verbs & synaq compound sub-entries
+	$(PYTHON) scripts/dossier_pass.py --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --kind mwe --limit $(or $(LIMIT),100) --batch-size $(or $(BATCH_SIZE),15) --model $(MODEL) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
+
+review-legacy: ## Audit active h1-legacy links (confirm or lossless auto-supersede)
+	$(PYTHON) scripts/dossier_pass.py --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --review-legacy --limit $(or $(LIMIT),100) --batch-size $(or $(BATCH_SIZE),15) --model $(MODEL) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
+
+concepts-mint: ## Deferred global clustering, batched confirmation, minting, and high-thinking critic
+	$(PYTHON) scripts/group_candidates.py build --db $(DB) --se-db $(SE_DB)
+	$(PYTHON) scripts/group_candidates.py confirm --db $(DB) --se-db $(SE_DB) --embed-dir $(EMBED_DIR) --limit $(or $(LIMIT),100) --model $(MODEL)
+	$(PYTHON) scripts/group_candidates.py mint --db $(DB) --se-db $(SE_DB)
+	$(PYTHON) scripts/adversarial_critic.py --db $(DB) --embed-dir $(EMBED_DIR) --model $(CRITIC_MODEL) --accept-hypernyms
+
+critic: ## Run batched adversarial critic (neon-high) and accept verified hypernym proposals
+	$(PYTHON) scripts/adversarial_critic.py --db $(DB) --embed-dir $(EMBED_DIR) --model $(CRITIC_MODEL) --accept-hypernyms
 
 fetch-wiki: ## Fetch Võro Wikipedia sitelinks
 	$(PYTHON) scripts/fetch_vrowiki.py --db $(DB) --out data/vrowiki_sitelinks.json
 
 fix-ili: ## Repair interlingual index links
-	$(PYTHON) scripts/fix_ili.py --db $(DB) --embed-dir embeddings --batch-size 20
+	$(PYTHON) scripts/fix_ili.py --db $(DB) --embed-dir $(EMBED_DIR) --batch-size 20
 
 export: ## Export the dictionary core as WN-LMF XML
 	$(PYTHON) scripts/export_wnlmf.py --db $(DB) --layer dict_core --out output/lewn-dict-core.xml
@@ -37,33 +78,5 @@ viz: ## Start the web UI at http://127.0.0.1:5173
 
 viz-refresh: export-viz viz ## Export fresh data and start the web UI
 
-# h2 harness: dictionary-first coverage, grouping and critic (see scripts/harness.py)
-ledger: ## Build the dictionary coverage ledger
-	$(PYTHON) scripts/build_ledger.py --db $(DB) --se-db $(SE_DB)
-
-mechanical-pass: ## Verify and apply exact-gloss links with Ekilex
-	$(PYTHON) scripts/deterministic_links.py --db $(DB) --se-db $(SE_DB) --apply
-
-reverse-pass: ## Search for candidates from South Estonian entries
-	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
-
-bare-pass: ## Review deferred one-word translations with corpus and Ekilex context
-	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-bare $(if $(filter 1,$(APPLY_EXACT_UNIQUE)),--apply-exact-unique) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
-
-review-legacy: ledger ## Review dictionary entries attached to active h1-legacy links
-	$(PYTHON) scripts/reverse_search.py --db $(DB) --se-db $(SE_DB) --review-legacy $(if $(filter 1,$(APPLY_EXACT_UNIQUE)),--apply-exact-unique) --limit $(or $(LIMIT),100) $(if $(LANG_FILTER),--lang $(LANG_FILTER))
-
-group-build: ## Build candidate groups
-	$(PYTHON) scripts/group_candidates.py build --db $(DB) --se-db $(SE_DB)
-
-group-confirm: ## Confirm candidate groups
-	$(PYTHON) scripts/group_candidates.py confirm --db $(DB) --limit $(or $(LIMIT),50)
-
-group-mint: ## Mint synsets from confirmed groups
-	$(PYTHON) scripts/group_candidates.py mint --db $(DB) --se-db $(SE_DB)
-
-critic: ## Review mappings with the adversarial critic
-	$(PYTHON) scripts/adversarial_critic.py --db $(DB) --embed-dir embeddings
-
-test: ## Run the pipeline and harness unit tests
+test: ## Run unit tests
 	$(PYTHON) -m unittest tests.test_pipeline tests.test_h2

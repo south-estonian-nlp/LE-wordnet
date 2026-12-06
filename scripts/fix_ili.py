@@ -21,8 +21,8 @@ import subprocess
 from array import array
 from pathlib import Path
 
-AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(Path.home() / ".local/bin/agy")
-AGY_MODEL = os.environ.get("LEWN_AGY_MODEL", "gemini-4-neon-medium")
+from agy_call import agy_json
+
 MAX_FIX_ILI_JSON_CHARS = 90_000
 
 POS_MAP: dict[str, set[str]] = {
@@ -354,33 +354,7 @@ def run_agy_fix_ili_batch(items: list[dict], db_path: Path) -> dict:
         "Return exactly one decision per input item, preserving `synset_id`.\n\n"
         f"Flagged Synsets Batch:\n{_serialize_items(items)}"
     )
-    proc = subprocess.run(
-        [
-            AGY_BIN,
-            "-p",
-            prompt,
-            "--model",
-            AGY_MODEL,
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--output-format",
-            "json",
-            "--json-schema",
-            FIX_ILI_SCHEMA,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode:
-        raise RuntimeError(f"agy exited with status {proc.returncode}")
-    outer = json.loads(proc.stdout)
-    if isinstance(outer, dict) and outer.get("status") == "ERROR":
-        raise RuntimeError(f"agy error: {outer.get('error')}")
-    for key in ("structured_output", "response", "result"):
-        if isinstance(outer, dict) and outer.get(key):
-            val = outer[key]
-            return json.loads(val) if isinstance(val, str) else val
-    return outer
+    return agy_json(prompt, json.loads(FIX_ILI_SCHEMA))
 
 
 def run_fix_ili(

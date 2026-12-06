@@ -68,7 +68,8 @@ def build_tree(cur: sqlite3.Cursor) -> tuple[dict, dict, dict, dict, dict, dict]
     lewn_id_to_estwn: dict[str, str] = {}
     new_le_concepts: list[dict] = []
     for lsid, origin, estwn_id, ili, pos, def_et, def_en, status in cur.execute(
-        "SELECT synset_id, origin, estwn_id, ili, pos, definition_et, definition_en, status FROM lewn_synsets"
+        """SELECT synset_id, origin, estwn_id, ili, pos, definition_et, definition_en, status
+           FROM lewn_synsets WHERE adversarial_status IN ('n/a', 'survived')"""
     ):
         if estwn_id and estwn_id in synsets:
             lewn_id_to_estwn[lsid] = estwn_id
@@ -93,9 +94,10 @@ def build_tree(cur: sqlite3.Cursor) -> tuple[dict, dict, dict, dict, dict, dict]
     sense_columns = {column[1] for column in cur.execute("PRAGMA table_info(lewn_senses)")}
     model_column = "model" if "model" in sense_columns else "NULL"
     version_column = "harness_version" if "harness_version" in sense_columns else "NULL"
+    active_filter = "WHERE link_status = 'active'" if "link_status" in sense_columns else ""
     for lsid, lang, lemma, match_type, conf, source, model, version in cur.execute(
         f"SELECT synset_id, lang, lemma, match_type, confidence, source_slug, {model_column}, {version_column} "
-        "FROM lewn_senses ORDER BY confidence DESC, id"
+        f"FROM lewn_senses {active_filter} ORDER BY confidence DESC, id"
     ):
         sense = {
             "lang": lang,
@@ -126,7 +128,7 @@ def build_tree(cur: sqlite3.Cursor) -> tuple[dict, dict, dict, dict, dict, dict]
             else:
                 hypo[src].append(tgt)
 
-    return synsets, estwn_lemmas, ili_en, lewn_by_estwn, hyper, hypo
+    return synsets, estwn_lemmas, ili_en, lewn_by_estwn, new_le_concepts, hyper, hypo
 
 
 def main() -> None:
@@ -146,7 +148,7 @@ def main() -> None:
     con = sqlite3.connect(args.db)
     cur = con.cursor()
 
-    synsets, estwn_lemmas, ili_en, lewn_by_estwn, hyper, hypo = build_tree(cur)
+    synsets, estwn_lemmas, ili_en, lewn_by_estwn, new_le_concepts, hyper, hypo = build_tree(cur)
 
     # Build a faithful spanning tree over the EstWN hypernym DAG:
     # 1. Roots = synsets with no hypernym that have at least one hyponym.
@@ -356,6 +358,18 @@ def main() -> None:
             "se": lewn["senses"],
         }
 
+    for concept in new_le_concepts:
+        if concept["senses"]:
+            mapped_details[concept["lewn_id"]] = {
+                "et": [],
+                "def_et": concept["def_et"],
+                "ili": "",
+                "en": "",
+                "def_en": concept["def_en"],
+                "status": "new_le_concept",
+                "se": concept["senses"],
+            }
+
     with open(out_dir / "mapped_details.json", "w", encoding="utf-8") as f:
         json.dump(mapped_details, f, ensure_ascii=False, separators=(",", ":"))
 
@@ -368,6 +382,9 @@ def main() -> None:
     for sid, lewn in lewn_by_estwn.items():
         for sense in lewn["senses"]:
             se_search.append([sense["lemma"], sense["lang"], sid])
+    for concept in new_le_concepts:
+        for sense in concept["senses"]:
+            se_search.append([sense["lemma"], sense["lang"], concept["lewn_id"]])
     with open(out_dir / "se_search.json", "w", encoding="utf-8") as f:
         json.dump(se_search, f, ensure_ascii=False, separators=(",", ":"))
 

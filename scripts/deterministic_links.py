@@ -22,7 +22,8 @@ from build_ledger import DEFAULT_SE_DB
 from dictionary_evidence import evidence_options
 from embed_estwn import load_env_key
 from harness import DETERMINISTIC, HARNESS_VERSION
-from reverse_search import POS_MAP
+
+POS_MAP = {"s": "n", "v": "v", "adj": "a", "adv": "b"}
 
 
 def retry_delay(error: HTTPError) -> float:

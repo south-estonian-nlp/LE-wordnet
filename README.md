@@ -1,31 +1,44 @@
-# South Estonian WordNet
+# South Estonian WordNet (LE-WordNet)
 
-Scripts, tests, and a browser interface for the South Estonian WordNet pilot.
+An open WN-LMF 1.0 WordNet for all seven South Estonian varieties (**Võro, Seto, Mulgi, Tartu, Leivu, Lutsi, and Kraasna**), linked to **Estonian Wordnet 2.7.0** and **Open English WordNet 2024** via the Collaborative Interlingual Index (CILI).
 
-Run the pipeline tasks from the Makefile. The pipeline uses a local lewn.db and
-the South Estonian dictionary database. Set SE_DB on the make command line to
-point to the dictionary database. The local databases, embeddings, and generated
-exports are separate from this source repository.
+> **Early Preview (`v0.1.0`):** Coverage is actively expanding and still incomplete — especially for Seto, Tartu, Leivu, Lutsi, and Kraasna. Synset links and lemmas will continue to improve across `0.x` releases.
 
-To run the browser interface, install dependencies with `npm ci --prefix web`,
-generate its data with `make export-viz`, and start it with `make viz`.
+## Public Release (`v0.1.0`)
 
-## Dictionary-first mapping
+Download `lewn-public.xml` (or `lewn-v0.1.0.tar.xz`) from the [GitHub Releases](https://github.com/south-estonian-nlp/LE-wordnet/releases) page.
 
-- `make start-pipeline` processes a bounded batch of dictionary uses, reviews
-  groups of supported unmatched senses, mints confirmed groups and runs the
-  critic. Later batches can link to those South Estonian synsets. Dictionary
-  entries attached to active legacy links are reserved for the legacy pass.
-- `make bare-pass` reviews deferred single-word translations using same-variety
-  corpus examples checked against the local database. If the project has an
-  Ekilex API key, it caches Standard Estonian definitions as context. Unique
-  exact matches are proposals by default. Set `APPLY_EXACT_UNIQUE=1` to apply
-  them explicitly.
-- Run `make review-legacy` after the ordinary dictionary and bare passes. It
-  starts from dictionary entries attached to active `h1-legacy` links, checks
-  the linked gloss for additional attested uses, and processes open sibling
-  meanings with the same dictionary-first matcher. It can also use the corpus
-  for bare translations. Reviews can confirm earlier links or add supported
-  links. The CLI's `--review-mapped` option covers mapped entries from all versions.
-- Set `LIMIT` and optionally `LANG_FILTER` when choosing a batch. The AGY CLI
-  needs the `south_estonian` MCP server for corpus and expanded WordNet lookup.
+- **20,733 attested senses** across **9,363 unique synsets** (practical orthography only, EstWN 2.7 Estonian + OEWN 2024 English definitions, CILI `ili` links, and reciprocal semantic relations).
+- **Per-variety coverage (`v0.1.0`):**
+  - Võro (`vro`): 14,377 senses (10,315 unique lemmas)
+  - Mulgi (`mulgi`): 3,324 senses (2,389 unique lemmas)
+  - Seto (`seto`): 2,176 senses (1,396 unique lemmas)
+  - Tartu (`tartu`): 621 senses (530 unique lemmas)
+  - Lutsi (`lutsi`): 136 · Leivu (`leivu`): 90 · Kraasna (`kraasna`): 9
+- **Attestation rule:** Public senses include only practical South Estonian orthography backed by cleared public dictionaries, multiple independent dictionary sources, or mechanistic attestation in real text corpora (including GiellaLT lemmatization).
+
+### Use with `south-estonian-sdk`
+
+```python
+from south_estonian.corpus import WordNetReader
+
+wn = WordNetReader("lewn-public.xml")
+for syn in wn.synsets("kiil", lang="vro"):
+    print(syn.id, syn.ili, syn.definition("et"), syn.definition("en"))
+```
+
+## Licensing & Credits
+
+- **Code:** [MIT License](LICENSE)
+- **Public WordNet dataset (`lewn-public.xml`):** **CC BY 4.0**
+- Built with and linked to **Estonian Wordnet 2.7.0** (University of Tartu, Princeton WordNet License), **Open English WordNet 2024 / CILI** (CC BY 4.0), and **Princeton WordNet** (WordNet License). See [NOTICE.md](NOTICE.md) for full attribution.
+
+---
+
+## Maintainer Pipeline
+
+Run tasks from the `Makefile`. The local pipeline uses `lewn.db` and `SE_DB`.
+
+- `make stats` — Terminal dashboard showing per-dictionary mapping %, per-variety breakdown, EstWN & ILI/OEWN coverage %, and remaining queues.
+- `python3 scripts/export_public_wnlmf.py --version 0.1.0` — Export the clean, CC BY 4.0 public WN-LMF XML (`output/lewn-public.xml`) with corpus + GiellaLT attestation filtering.
+- `make export` / `make viz-refresh` — Export full working WN-LMF XML and refresh the interactive web visualizer (`http://127.0.0.1:5173`).

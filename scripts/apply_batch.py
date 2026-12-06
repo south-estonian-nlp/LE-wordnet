@@ -15,6 +15,7 @@ from pathlib import Path
 from build_ledger import headword_key
 from dictionary_evidence import WIKI_SOURCE, verified_corpus_usage, verified_evidence
 from harness import DETERMINISTIC, HARNESS_VERSION, ensure_v2_schema, record_link_event
+from ortho import canonical_lemma
 
 
 VALID_MATCH_TYPES = {"eq_synonym", "eq_near_synonym", "corpus_attested"}
@@ -254,8 +255,8 @@ def apply_batch(batch_path: Path, db_path: Path, force: bool = False, se_db_path
                         senses_rejected += 1
                         continue
                     evidence = {**evidence, "citation": citation}
-                exact_lemma = db_hw if db_hw else s["lemma"]
-                exact_raw = db_hw if db_hw else s.get("raw_headword", exact_lemma)
+                exact_raw = db_hw if db_hw else s.get("raw_headword", s["lemma"])
+                exact_lemma = canonical_lemma(exact_raw, lang=s["lang"])
                 norm_mt = normalize_match_type(s.get("match_type"), layer=s_layer)
                 if require_sense_evidence and s_layer == "dict_core" and norm_mt != "eq_synonym":
                     senses_held += 1

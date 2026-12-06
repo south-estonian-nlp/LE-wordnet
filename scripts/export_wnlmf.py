@@ -43,11 +43,13 @@ def slugify(text: str) -> str:
 def export_wnlmf(db_path: Path, out_path: Path, layer: str = "dict_core") -> None:
     conn = sqlite3.connect(db_path)
 
+    has_link_status = "link_status" in {row[1] for row in conn.execute("PRAGMA table_info(lewn_senses)")}
+    active_clause = "link_status = 'active'" if has_link_status else "1=1"
     if layer == "all":
-        sense_where = ""
+        sense_where = f"WHERE {active_clause}"
         sense_params: tuple = ()
     else:
-        sense_where = "WHERE layer = ?"
+        sense_where = f"WHERE layer = ? AND {active_clause}"
         sense_params = (layer,)
 
     senses = conn.execute(
@@ -80,7 +82,7 @@ def export_wnlmf(db_path: Path, out_path: Path, layer: str = "dict_core") -> Non
                    s.status, s.adversarial_status
             FROM lewn_synsets s
             LEFT JOIN ili_en i ON i.ili = s.ili
-            WHERE s.adversarial_status != 'merged_to_estwn'
+            WHERE s.adversarial_status IN ('n/a', 'survived')
             ORDER BY s.synset_id
             """
         ).fetchall()
@@ -93,7 +95,7 @@ def export_wnlmf(db_path: Path, out_path: Path, layer: str = "dict_core") -> Non
                    s.status, s.adversarial_status
             FROM lewn_synsets s
             LEFT JOIN ili_en i ON i.ili = s.ili
-            WHERE s.adversarial_status != 'merged_to_estwn'
+            WHERE s.adversarial_status IN ('n/a', 'survived')
             ORDER BY s.synset_id
             """
         ).fetchall()
@@ -106,7 +108,7 @@ def export_wnlmf(db_path: Path, out_path: Path, layer: str = "dict_core") -> Non
                    CASE WHEN ili_status IN ('ok', 'verified') THEN definition_en ELSE '' END AS definition_en,
                    status, adversarial_status
             FROM lewn_synsets
-            WHERE adversarial_status != 'merged_to_estwn'
+            WHERE adversarial_status IN ('n/a', 'survived')
             ORDER BY synset_id
             """
         ).fetchall()
@@ -115,7 +117,7 @@ def export_wnlmf(db_path: Path, out_path: Path, layer: str = "dict_core") -> Non
             """
             SELECT synset_id, origin, layer, estwn_id, ili, pos, definition_et, definition_en, status, adversarial_status
             FROM lewn_synsets
-            WHERE adversarial_status != 'merged_to_estwn'
+            WHERE adversarial_status IN ('n/a', 'survived')
             ORDER BY synset_id
             """
         ).fetchall()
